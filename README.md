@@ -448,3 +448,16 @@ posts unaccounted for -- so you can grep the rendered site for an overview.
 % grep -ro MIRROR-MISSING-POST site/*.html | wc -l  # total gaps across the mirror
 % grep -rl MIRROR-INCOMPLETE-TOPIC site/ | wc -l  # topics missing posts
 ```
+
+## Running a mirror on autopilot
+
+[discourse-mirror-template](https://github.com/0xB10C/discourse-mirror-template)
+is a GitHub repository template for keeping a mirror of one forum up to date
+without being asked. Every night a GitHub Actions run syncs the archive with
+`archive.py`, commits whatever changed, and publishes the site `mirror.py`
+renders to GitHub Pages; once a month it does a full sync to repair gaps. The
+archive, images and all, lives in that repository, so the mirror outlasts both
+the forum and this tool.
+
+Use it by making a repository from the template, pointing its `config.env` at
+the forum, and enabling Pages. One repository per forum.
