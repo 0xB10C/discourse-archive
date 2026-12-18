@@ -31,6 +31,11 @@ except ImportError:
 
 log = logging.getLogger('archive')
 
+# How many pages of `/raw/<topic>` to ask for before giving up on a topic. A
+# page holds roughly 150KB of markdown, so this is a limit only a pathological
+# topic reaches, and it is here to bound a server that never says "no more".
+MAX_RAW_PAGES = 100
+
 
 parser = argparse.ArgumentParser(
     'discourse-archive',
@@ -69,7 +74,7 @@ def http_get(path) -> str:
 
     while True:
         try:
-            with urllib.request.urlopen(f"{args().url}{path}") as f:
+            with urllib.request.urlopen(f"{args().url}{path}", timeout=60) as f:
                 return f.read().decode()
         except Exception:
             time.sleep(backoff)
@@ -448,6 +453,45 @@ def backfill_topics(posts_dir: Path, topics_dir: Path) -> None:
              len(archived_topic_ids(topics_dir)), topics_dir)
 
 
+def fetch_topic_markdown(topic_id: int) -> str:
+    """The whole of a topic's markdown, pulled page by page from `/raw/`.
+
+    `/raw/<id>` returns as much of the topic as fits one page and `?page=N`
+    the rest, so a long topic takes several requests. A page past the end
+    comes back empty, which is what normally ends the walk.
+
+    The page cap and the repeat check are the guards, for a server that never
+    says "no more": without them a page that keeps coming back with content is
+    re-fetched and appended until the run is killed. They do not cover a topic
+    that no longer exists, whose pages are all a 404 that `http_get` retries
+    and then gives up the whole run over.
+    """
+    body = http_get(f"/raw/{topic_id}")
+    if not body:
+        return ''
+
+    previous = body
+    for page_num in range(2, MAX_RAW_PAGES + 1):
+        log.debug("fetching page %d of topic %d markdown", page_num, topic_id)
+        more_body = http_get(f"/raw/{topic_id}?page={page_num}")
+
+        if not more_body:
+            break
+        if more_body == previous:
+            log.warning("topic %d: page %d repeats the page before it, taking "
+                        "the topic as complete", topic_id, page_num)
+            break
+
+        body += f"\n{more_body}"
+        previous = more_body
+        time.sleep(0.3)
+    else:
+        log.warning("topic %d: stopped at the %d page limit, its markdown may "
+                    "be truncated", topic_id, MAX_RAW_PAGES)
+
+    return body
+
+
 def main() -> None:
     """
     Sync posts back to `metdata[last_sync_date] - 1 day`, and then save the rendered
@@ -529,6 +573,8 @@ def main() -> None:
             break
 
         time.sleep(5)
+        log.info("fetching the posts before id %s (%d topics seen so far)",
+                 last_id, len(topics_to_get))
         posts = http_get_json(
             f'/posts.json?before={last_id}')['latest_posts']
 
@@ -536,6 +582,7 @@ def main() -> None:
         # `before - 50`, so if we don't get any results we have to kind of scan.
         while not posts and last_id >= 0:
             # This is probably off-by-one, but doesn't hurt to be safe.
+            log.info("no posts before id %d, scanning back", last_id)
             last_id -= 49
             posts = http_get_json(
                 f'/posts.json?before={last_id}')['latest_posts']
@@ -548,21 +595,18 @@ def main() -> None:
 
     time.sleep(3)
 
-    for topic in topics_to_get.values():
+    for n, topic in enumerate(topics_to_get.values(), 1):
+        log.info("[%d/%d] fetching topic %d", n, len(topics_to_get), topic.id)
         data = http_get_json(f"/t/{topic.id}.json")
         # Save the metadata before the markdown: it's what the mirror needs,
         # and it's still worth having for a topic whose `/raw/` is empty.
         Topic.from_json(data, '').save_metadata(topics_meta_dir)
 
-        body = http_get(f"/raw/{topic.id}")
-        page_num = 2
+        body = fetch_topic_markdown(topic.id)
 
         if not body:
             log.warning("could not retrieve topic %d markdown", topic.id)
             continue
-
-        while (more_body := http_get(f"/raw/{topic.id}?page={page_num}")):
-            body += f"\n{more_body}"
 
         t = Topic.from_json(data, body)
         t.save_rendered(topics_dir)
