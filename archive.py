@@ -68,6 +68,10 @@ def args():
     return parser.parse_args()
 
 
+class ClientError(Exception):
+    """A request the server refused in a way that retrying will not fix."""
+
+
 def http_get(path) -> str:
     log.debug("HTTP GET %s", path)
     backoff = 3
@@ -76,13 +80,32 @@ def http_get(path) -> str:
         try:
             with urllib.request.urlopen(f"{args().url}{path}", timeout=60) as f:
                 return f.read().decode()
-        except Exception:
-            time.sleep(backoff)
-            backoff *= 2
+        except Exception as e:
+            # A 4xx that is not a ratelimit is the server's final answer: the
+            # thing is gone, or it is not ours to read. Climbing the whole
+            # retry ladder and then ending the run over it costs six minutes
+            # and every post the run had left to fetch, which is a steep price
+            # for one deleted topic. Hand it to the caller to skip instead.
+            if (isinstance(e, urllib.error.HTTPError)
+                    and 400 <= e.code < 500 and e.code != 429):
+                log.warning("%s: HTTP %d, not retrying", path, e.code)
+                raise ClientError(f"{path}: HTTP {e.code}") from e
 
             if backoff >= 256:
                 log.exception('ratelimit exceeded, or something else wrong?')
                 sys.exit(1)
+
+            log.debug("%s: %s, retrying in %ds", path, e, backoff)
+            time.sleep(backoff)
+            backoff *= 2
+
+
+def http_get_text(path) -> str:
+    """`http_get`, treating a refused request as an empty result."""
+    try:
+        return http_get(path)
+    except ClientError:
+        return ''
 
 
 def http_get_json(path) -> dict:
@@ -462,18 +485,18 @@ def fetch_topic_markdown(topic_id: int) -> str:
 
     The page cap and the repeat check are the guards, for a server that never
     says "no more": without them a page that keeps coming back with content is
-    re-fetched and appended until the run is killed. They do not cover a topic
-    that no longer exists, whose pages are all a 404 that `http_get` retries
-    and then gives up the whole run over.
+    re-fetched and appended until the run is killed. A topic that no longer
+    exists answers every page with a 404, which comes back here as an empty
+    page and ends the walk.
     """
-    body = http_get(f"/raw/{topic_id}")
+    body = http_get_text(f"/raw/{topic_id}")
     if not body:
         return ''
 
     previous = body
     for page_num in range(2, MAX_RAW_PAGES + 1):
         log.debug("fetching page %d of topic %d markdown", page_num, topic_id)
-        more_body = http_get(f"/raw/{topic_id}?page={page_num}")
+        more_body = http_get_text(f"/raw/{topic_id}?page={page_num}")
 
         if not more_body:
             break
@@ -597,7 +620,10 @@ def main() -> None:
 
     for n, topic in enumerate(topics_to_get.values(), 1):
         log.info("[%d/%d] fetching topic %d", n, len(topics_to_get), topic.id)
-        data = http_get_json(f"/t/{topic.id}.json")
+        data = fetch_topic(topic.id)
+        if data is None:
+            continue
+
         # Save the metadata before the markdown: it's what the mirror needs,
         # and it's still worth having for a topic whose `/raw/` is empty.
         Topic.from_json(data, '').save_metadata(topics_meta_dir)
